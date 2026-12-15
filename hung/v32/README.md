@@ -16,15 +16,15 @@ The current best version.
 
 ## Results
 
-Two full runs on the 50 public instances, 600 s, 8 threads.
+Two full runs on the 50 public instances, 600 s, 8 threads. Gurobi comparisons count all 50 by size, including the 5 where our local checker cannot confirm Gurobi's reference (see the [main page](../README.md)). On those 5 this version is larger only on no-ip-65059 (4779 against 4604).
 
 | | run 1, run 2 |
 |---|---|
 | score | 0.942, 0.942 |
 | passed | 50, 50 |
-| smaller than Gurobi | 33, 32 |
-| equal | 10, 9 |
-| larger | 2, 4 |
+| smaller than Gurobi | 36, 35 |
+| equal | 11, 10 |
+| larger | 3, 5 |
 
 Larger than Gurobi in one run or the other, stein45inf (225, 238 against 213), hole10 (653 in one
 run), hole9 (480 in one run), osun (21 in one run), hexgrid (229 in one run), each by a few

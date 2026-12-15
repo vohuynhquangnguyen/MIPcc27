@@ -8,19 +8,31 @@ explains what all versions share.
 
 Two full runs each on the 50 public instances, 600 s, 8 threads, checked with the official checker
 (SCIP, with HiGHS when SCIP cannot decide). Score is our estimate of the competition formula. The
-last three columns compare our size with Gurobi's reference answer on the 45 instances where that
-answer passes the checker.
+last three columns compare our size with the size of Gurobi's reference answer on all 50.
 
 | version | score run 1, run 2 | passed | smaller than Gurobi | equal | larger |
 |---|---|---|---|---|---|
-| [v25](v25/) | 0.890, 0.897 | 50, 50 | 28, 28 | 6, 6 | 11, 11 |
-| [v28](v28/) | 0.936, 0.941 | 50, 50 | 32, 31 | 5, 5 | 8, 9 |
-| [v30](v30/) | 0.941, 0.938 | 50, 50 | 32, 32 | 9, 7 | 4, 6 |
-| [v32](v32/), **best** | 0.942, 0.942 | 50, 50 | 33, 32 | 10, 9 | 2, 4 |
+| [v25](v25/) | 0.890, 0.897 | 50, 50 | 31, 31 | 7, 7 | 12, 12 |
+| [v28](v28/) | 0.936, 0.941 | 50, 50 | 35, 34 | 6, 6 | 9, 10 |
+| [v30](v30/) | 0.941, 0.938 | 50, 50 | 35, 35 | 10, 8 | 5, 7 |
+| [v32](v32/), **best** | 0.942, 0.942 | 50, 50 | 36, 35 | 11, 10 | 3, 5 |
 
-Where v32 still loses to Gurobi it is by a few elements, and on 7 instances Gurobi's answer is
-proved to be the smallest possible, so a tie is the best anyone can do there (hole9, hole10, the
-grid vertex cover, p0201inf, enlight4, flugplinf, stein15inf).
+On 5 of the 50 our local checker cannot confirm Gurobi's own reference answer in its time limit
+(SCIP returns unknown). The official judge is Gurobi itself, so those references are counted by
+size like the rest. On these 5 every posted version gives the same picture.
+
+| instance | ours (v32, two runs) | Gurobi | |
+|---|---|---|---|
+| neos-4558049-warta | 1068, 1068 | 1571 | smaller |
+| neos859080 | 262, 238 | 412 | smaller |
+| neos-3135947-otra | 21, 15 | 23 | smaller |
+| neos-5115982-kedron | 12, 12 | 12 | equal |
+| no-ip-65059 | 4779, 4779 | 4604 | **larger**, v26 once reached 4561 |
+
+Where v32 is larger it is by a few elements (stein45inf, hole10, hole9, osun, hexgrid, each in one
+run or both) and on no-ip-65059 by 175. On 7 instances Gurobi's answer is proved to be the smallest
+possible, so a tie is the best anyone can do there (hole9, hole10, the grid vertex cover, p0201inf,
+enlight4, flugplinf, stein15inf).
 
 Every other version, including the ones that failed, is in its own folder too, with what it tried
 and how it went. See [HISTORY.md](HISTORY.md) for the full list.

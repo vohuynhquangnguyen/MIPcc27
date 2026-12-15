@@ -13,15 +13,15 @@
 
 ## Results
 
-Two full runs on the 50 public instances, 600 s, 8 threads.
+Two full runs on the 50 public instances, 600 s, 8 threads. Gurobi comparisons count all 50 by size, including the 5 where our local checker cannot confirm Gurobi's reference (see the [main page](../README.md)). On those 5 this version is larger only on no-ip-65059 (4779 against 4604).
 
 | | run 1, run 2 |
 |---|---|
 | score | 0.936, 0.941 |
 | passed | 50, 50 |
-| smaller than Gurobi | 32, 31 |
-| equal | 5, 5 |
-| larger | 8, 9 |
+| smaller than Gurobi | 35, 34 |
+| equal | 6, 6 |
+| larger | 9, 10 |
 
 Remaining larger than Gurobi in the best of the two runs, enlight4, flugplinf, hole10, osun,
 neos-807454, stargod, stein45inf, each by a few elements except neos-807454 (77 against 65).

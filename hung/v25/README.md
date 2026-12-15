@@ -16,17 +16,17 @@ The shared pipeline of the [main page](../README.md), with
 
 ## Results
 
-Two full runs on the 50 public instances, 600 s, 8 threads.
+Two full runs on the 50 public instances, 600 s, 8 threads. Gurobi comparisons count all 50 by size, including the 5 where our local checker cannot confirm Gurobi's reference (see the [main page](../README.md)). On those 5 this version is larger only on no-ip-65059 (4779 against 4604).
 
 | | run 1, run 2 |
 |---|---|
 | score | 0.890, 0.897 |
 | passed | 50, 50 |
-| smaller than Gurobi | 28, 28 |
-| equal | 6, 6 |
-| larger | 11, 11 |
+| smaller than Gurobi | 31, 31 |
+| equal | 7, 7 |
+| larger | 12, 12 |
 
-Larger than Gurobi on 11 instances in both runs. Clearly on the neos-3426xxx family (dingo about
+Larger than Gurobi on 12 instances in both runs (11 plus no-ip-65059). Clearly on the neos-3426xxx family (dingo about
 3750 against 1867, dijle 3488 against 2402, dives about 8760 against 7754), where tests turn into
 hard MIPs late in the row phase, and on enlight11 (202 against 152) and neos-807454 (163 against
 65). By a few elements on hole9, hole10, osun, hexgrid, stargod and stein45inf.
