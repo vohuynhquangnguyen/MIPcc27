@@ -22,6 +22,9 @@ Where v32 still loses to Gurobi it is by a few elements, and on 7 instances Guro
 proved to be the smallest possible, so a tie is the best anyone can do there (hole9, hole10, the
 grid vertex cover, p0201inf, enlight4, flugplinf, stein15inf).
 
+Every other version, including the ones that failed, is in its own folder too, with what it tried
+and how it went. See [HISTORY.md](HISTORY.md) for the full list.
+
 ## How every version works
 
 ### Main objects

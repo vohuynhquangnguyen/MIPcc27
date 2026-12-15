@@ -1,0 +1,1201 @@
+"""MIPcc27 IIS solver, version 0.
+
+Deletion filter over rows, continuous bounds and integrality, with
+- a feasible point cache, so a stored point that breaks exactly one kept element
+  proves that element necessary without a solve (and is its certificate)
+- an LP relaxation test before each MIP test, since an infeasible LP proves the
+  subsystem infeasible
+- dynamic batch sizes, removing many elements per solve while that works
+- a hard deadline, the answer on disk is always an infeasible subsystem
+
+Usage  python solver.py INSTANCE SOLUTION
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+import highspy
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "external" / "mipcc27"))
+sys.path.insert(0, str(HERE))
+from mipcc_iis_checker.backend.highs import HighsBackend  # noqa: E402
+
+TOL = 1e-5            # the checker's absolute tolerance
+INF_TOL = float(os.environ.get("IIS_INF_TOL", "1e-4"))  # infeasible verdicts only believed at this looser tolerance
+SOLVE_TOL = INF_TOL
+CERT_TOL = 1e-9       # tolerance for points meant as certificates
+MARGIN = 0.25 * TOL   # certificates must hold with this extra slack
+VERIFY = os.environ.get("IIS_VERIFY", "1") == "1"              # SCIP check of the final answer
+DEBUG_VERIFY = os.environ.get("IIS_DEBUG_VERIFY", "0") == "1"  # SCIP check of every INF verdict
+TRACE = os.environ.get("IIS_TRACE", "0") == "1"                # log every filter decision
+LP_IIS = os.environ.get("IIS_LP_IIS", "1") == "1"             # HiGHS LP IIS first cut
+ADD_MIN_ROWS = int(os.environ.get("IIS_ADD_MIN_ROWS", "1000"))  # additive phase above this many rows
+CPSAT = os.environ.get("IIS_CPSAT", "1") == "1"                # CP-SAT core filter for pure-integer models
+CP_SHARE = float(os.environ.get("IIS_CP_SHARE", "0.25"))      # share of remaining time for the CP-SAT filter
+IMPROVE = os.environ.get("IIS_IMPROVE", "1") == "1"
+PAR = int(os.environ.get("IIS_PAR", "0"))  # parallel test workers, 0 means MIPCC_THREADS            # reruns with shuffled orders in spare time
+IMPROVE_STALE = int(os.environ.get("IIS_IMPROVE_STALE", "3"))  # stop after this many reruns without a gain
+
+
+def log(*a):
+    print(f"[{time.time() - T0:8.2f}s]", *a, file=sys.stderr, flush=True)
+
+
+T0 = float(os.environ.get("IIS_T0", time.time()))  # the supervisor's start time when run as its child
+
+
+class Model:
+    def __init__(self, path: str):
+        be = HighsBackend()
+        be.load_mps(path)
+        m = be.np_model
+        self.np = m
+        self.hbe = be
+        self.path = path
+        self._scip = None
+        self.A = m.A.tocsr()
+        self.Ac = self.A.tocsc()
+        self.rhs = np.asarray(m.rhs, dtype=float)
+        s = np.asarray(m.senses, dtype="U1")
+        self.is_le = np.isin(s, ("<", "="))
+        self.is_ge = np.isin(s, (">", "="))
+        self.lb = np.asarray(m.lb, dtype=float)
+        self.ub = np.asarray(m.ub, dtype=float)
+        self.is_int = np.asarray(m.is_integer, dtype=bool)
+        self.vnames = [str(v) for v in m.variable_names]
+        self.rnames = [str(r) for r in m.constraint_names]
+        self.m, self.n = self.A.shape
+        self.row_lo = np.where(self.is_ge, self.rhs, -np.inf)
+        self.row_up = np.where(self.is_le, self.rhs, np.inf)
+        self.row_lo[~np.isfinite(self.rhs)] = -np.inf
+        self.row_up[~np.isfinite(self.rhs)] = np.inf
+
+
+class State:
+    """Kept elements. Bounds of an integer variable are enforced while its integrality is kept."""
+
+    def __init__(self, M: Model):
+        self.row = np.ones(M.m, bool)
+        self.lb = np.isfinite(M.lb).copy()
+        self.ub = np.isfinite(M.ub).copy()
+        self.int = M.is_int.copy()
+
+    def copy(self):
+        s = State.__new__(State)
+        s.row, s.lb, s.ub, s.int = self.row.copy(), self.lb.copy(), self.ub.copy(), self.int.copy()
+        return s
+
+    def eff_lb(self):
+        return self.lb | self.int
+
+    def eff_ub(self):
+        return self.ub | self.int
+
+
+# element ids are (kind, index) with kind in "row", "lb", "ub", "int"
+
+
+def snap(M: Model, x: np.ndarray) -> np.ndarray:
+    """Round integer variables that are within TOL of an integer to that integer exactly.
+
+    Solvers judge such points after rounding, and on big-M rows (coefficients up to 1e7) a
+    1e-11 offset hides a row violation of hundreds. A snapped point that still fits is also a
+    strictly stronger certificate."""
+    x = np.asarray(x, dtype=float).copy()
+    r = np.round(x)
+    near = M.is_int & (np.abs(x - r) <= TOL)
+    x[near] = r[near]
+    return x
+
+
+def violations(M: Model, x: np.ndarray, tol: float):
+    """Boolean masks of atoms that x violates by more than tol."""
+    act = M.A @ x
+    vr = (M.is_le & (act - M.rhs > tol)) | (M.is_ge & (M.rhs - act > tol))
+    vr &= np.isfinite(M.rhs)
+    vl = np.isfinite(M.lb) & (x < M.lb - tol)
+    vu = np.isfinite(M.ub) & (x > M.ub + tol)
+    vi = M.is_int & (np.abs(x - np.round(x)) > tol)
+    return vr, vl, vu, vi
+
+
+def broken_kept(M, S: State, viol):
+    """Kept elements a point breaks, as a list of (kind, idx). Forced int bounds count as the int."""
+    vr, vl, vu, vi = viol
+    # bounds of a kept integer variable are always enforced and are not elements,
+    # so a point breaking one proves nothing about any single element
+    if ((vl | vu) & S.int).any():
+        return None
+    out = [("row", int(i)) for i in np.flatnonzero(vr & S.row)]
+    out += [("lb", int(j)) for j in np.flatnonzero(vl & S.lb)]
+    out += [("ub", int(j)) for j in np.flatnonzero(vu & S.ub)]
+    out += [("int", int(j)) for j in np.flatnonzero(vi & S.int)]
+    return out
+
+
+class Oracle:
+    def __init__(self, M: Model, threads: int):
+        self.M = M
+        self.threads = threads
+        self.calls = {"lp": 0, "mip": 0}
+        self.cache: list[tuple[np.ndarray, tuple]] = []  # (x, violation masks at TOL - MARGIN)
+        self.last = None  # point behind the most recent FEAS answer of test()
+        self.by_elem: dict = {}  # atom -> ids of cached points breaking it
+        self.judge = False  # judge mode, see _judge_test
+
+    def _solve(self, S: State, relax_int: bool, tol: float, tlimit: float):
+        M = self.M
+        lp = highspy.HighsLp()
+        rows = np.flatnonzero(S.row)
+        sub = M.A[rows].tocsc()
+        lp.num_col_ = M.n
+        lp.num_row_ = len(rows)
+        lp.col_cost_ = np.zeros(M.n)
+        lp.col_lower_ = np.where(S.eff_lb(), M.lb, -np.inf)
+        lp.col_upper_ = np.where(S.eff_ub(), M.ub, np.inf)
+        if not relax_int and S.int.any():
+            lp.integrality_ = [highspy.HighsVarType.kInteger if f else highspy.HighsVarType.kContinuous
+                               for f in S.int]
+        lp.row_lower_ = M.row_lo[rows]
+        lp.row_upper_ = M.row_up[rows]
+        mat = highspy.HighsSparseMatrix()
+        mat.format_ = highspy.MatrixFormat.kColwise
+        mat.start_ = sub.indptr.tolist()
+        mat.index_ = sub.indices.tolist()
+        mat.value_ = sub.data.tolist()
+        lp.a_matrix_ = mat
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("threads", self.threads)
+        h.setOptionValue("primal_feasibility_tolerance", tol)
+        h.setOptionValue("mip_feasibility_tolerance", tol)
+        h.setOptionValue("time_limit", max(tlimit, 0.01))
+        h.passModel(lp)
+        h.run()
+        st = h.getModelStatus()
+        if st == highspy.HighsModelStatus.kInfeasible:
+            return "INF", None
+        if h.getInfo().primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
+            return "FEAS", np.asarray(h.getSolution().col_value, dtype=float)
+        return "UNK", None
+
+    def lp_iis(self, S: State, tlimit: float):
+        """HiGHS LP IIS of S with integrality dropped. Returns a smaller State or None."""
+        M = self.M
+        rows = np.flatnonzero(S.row)
+        sub = M.A[rows].tocsc()
+        lp = highspy.HighsLp()
+        lp.num_col_, lp.num_row_ = M.n, len(rows)
+        lp.col_cost_ = np.zeros(M.n)
+        lp.col_lower_ = np.where(S.eff_lb(), M.lb, -np.inf)
+        lp.col_upper_ = np.where(S.eff_ub(), M.ub, np.inf)
+        lp.row_lower_, lp.row_upper_ = M.row_lo[rows], M.row_up[rows]
+        mat = highspy.HighsSparseMatrix()
+        mat.format_ = highspy.MatrixFormat.kColwise
+        mat.start_, mat.index_, mat.value_ = sub.indptr.tolist(), sub.indices.tolist(), sub.data.tolist()
+        lp.a_matrix_ = mat
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("primal_feasibility_tolerance", SOLVE_TOL)
+        h.setOptionValue("iis_strategy", 6)
+        h.setOptionValue("time_limit", max(tlimit, 0.1))
+        h.setOptionValue("iis_time_limit", max(tlimit, 0.1))
+        h.passModel(lp)
+        h.run()
+        if h.getModelStatus() != highspy.HighsModelStatus.kInfeasible:
+            return None
+        st, I = h.getIis()
+        if st == highspy.HighsStatus.kError or not I.valid_:
+            return None
+        T = S.copy()
+        T.int[:] = False
+        T.row[:] = False
+        T.row[rows[np.asarray(list(I.row_index_), dtype=int)]] = True
+        T.lb[:] = False
+        T.ub[:] = False
+        for j, b in zip(I.col_index_, I.col_bound_):
+            b = int(b)
+            if b in (2, 4):
+                T.lb[j] = np.isfinite(M.lb[j]) and S.eff_lb()[j]
+            if b in (3, 4):
+                T.ub[j] = np.isfinite(M.ub[j]) and S.eff_ub()[j]
+        return T
+
+    def add_point(self, x):
+        if not np.all(np.isfinite(x)):
+            return
+        x = snap(self.M, x)
+        viol = violations(self.M, x, TOL - MARGIN)
+        pid = len(self.cache)
+        self.cache.append((x, viol))
+        # index the point under every atom it breaks, so witness lookups only scan relevant points
+        vr, vl, vu, vi = viol
+        for kind, mask in (("row", vr), ("lb", vl), ("ub", vu), ("int", vi)):
+            for i in np.flatnonzero(mask):
+                self.by_elem.setdefault((kind, int(i)), []).append(pid)
+
+    def cached_witness(self, S: State, e):
+        """A cached point that breaks exactly e among kept elements (with margin)."""
+        for pid in reversed(self.by_elem.get(e, ())):
+            x, viol = self.cache[pid]
+            b = broken_kept(self.M, S, viol)
+            if b is not None and b == [e] and self._strict(x, e):
+                return x
+        return None
+
+    def cached_feasible(self, S: State):
+        for x, viol in reversed(self.cache):
+            b = broken_kept(self.M, S, viol)
+            if b is not None and not b:
+                return x
+        return None
+
+    def _strict(self, x, e):
+        """e must be broken by clearly more than TOL."""
+        M = self.M
+        k, i = e
+        t = TOL + MARGIN
+        if k == "row":
+            a = M.A[i] @ x
+            return (M.is_le[i] and a - M.rhs[i] > t) or (M.is_ge[i] and M.rhs[i] - a > t)
+        if k == "lb":
+            return x[i] < M.lb[i] - t
+        if k == "ub":
+            return x[i] > M.ub[i] + t
+        return abs(x[i] - round(x[i])) > t
+
+    def test(self, S: State, tlimit: float):
+        """Is subsystem S infeasible? returns 'INF', 'FEAS' or 'UNK'."""
+        xc = self.cached_feasible(S)
+        if xc is not None:
+            self.last = xc
+            return "FEAS"
+        if self.judge:
+            return self._judge_test(S, tlimit)
+        # INF is only believed at the loose tolerance INF_TOL (no point within 1e-4, so none
+        # within the checker's 1e-5). FEAS is only believed with a point that satisfies S within TOL.
+        # Anything in between is the grey zone and reported UNK, which keeps the elements.
+        t0 = time.time()
+
+        def left():
+            return tlimit - (time.time() - t0)
+
+        def good(x):
+            if not np.all(np.isfinite(x)):
+                return False
+            x = snap(self.M, x)
+            self.add_point(x)
+            b = broken_kept(self.M, S, violations(self.M, x, TOL))
+            if b is not None and not b:
+                self.last = x
+                return True
+            return False
+
+        relax_only = not S.int.any()
+        self.calls["lp"] += 1
+        st, x = self._solve(S, True, INF_TOL, tlimit)
+        if st == "INF":
+            return "INF"
+        if st == "FEAS" and good(x):
+            return "FEAS"
+        if relax_only:
+            st, x = self._solve(S, True, CERT_TOL, left())
+            return "FEAS" if st == "FEAS" and good(x) else "UNK"
+        self.calls["mip"] += 1
+        st, x = self._solve(S, False, INF_TOL, left())
+        if TRACE:
+            log(f"  mip tol={INF_TOL:g} -> {st}")
+        if st == "INF":
+            return "INF"
+        if st == "FEAS" and good(x):
+            return "FEAS"
+        if st == "UNK":
+            return "UNK"
+        self.calls["mip"] += 1
+        self.calls["grey"] = self.calls.get("grey", 0) + 1
+        st, x = self._solve(S, False, CERT_TOL, left())
+        if TRACE:
+            log(f"  mip tol={CERT_TOL:g} -> {st}")
+        return "FEAS" if st == "FEAS" and good(x) else "UNK"
+
+    def _judge_test(self, S: State, tlimit: float) -> str:
+        """Judge mode, for numerically hard models where our own tests and the checker disagree.
+
+        Asks the official checker's HiGHS backend at the checker tolerance, and believes INF only
+        if the checker's SCIP backend does not find a point either. A cheap own LP test first
+        catches easy FEAS cases with a point to cache."""
+        self.calls["judge"] = self.calls.get("judge", 0) + 1
+        t0 = time.time()
+        st, x = self._solve(S, True, CERT_TOL, max(1.0, 0.2 * tlimit))
+        if st == "FEAS" and x is not None and np.all(np.isfinite(x)):
+            x = snap(self.M, x)
+            b = broken_kept(self.M, S, violations(self.M, x, TOL))
+            if b is not None and not b:
+                self.add_point(x)
+                self.last = x
+                return "FEAS"
+        lft = max(1.0, tlimit - (time.time() - t0))
+        h = highs_status(self.M, S, TOL, lft / 2)
+        if h != "INF":
+            return h
+        c = scip_status(self.M, S, TOL, max(1.0, tlimit - (time.time() - t0)))
+        return "FEAS" if c == "FEAS" else "INF"
+
+    def certificate(self, S: State, e, tlimit: float):
+        x = self.cached_witness(S, e)
+        if x is not None:
+            return x
+        T = S.copy()
+        drop(T, e)
+        st, x = self._solve(T, False, CERT_TOL, tlimit)
+        if st != "FEAS":
+            return None
+        if not np.all(np.isfinite(x)):
+            return None
+        x = snap(self.M, x)
+        self.add_point(x)
+        b = broken_kept(self.M, S, violations(self.M, x, TOL - MARGIN))
+        if b == [e] and self._strict(x, e):
+            return x
+        return None
+
+
+def name_sets(M: Model, S: State):
+    """Kept rows, applied bounds and kept integers by name, as the checker builds them."""
+    rows = {M.rnames[i] for i in np.flatnonzero(S.row)}
+    lbs = {M.vnames[j] for j in np.flatnonzero(S.eff_lb() & np.isfinite(M.lb))}
+    ubs = {M.vnames[j] for j in np.flatnonzero(S.eff_ub() & np.isfinite(M.ub))}
+    ints = {M.vnames[j] for j in np.flatnonzero(S.int)}
+    return rows, lbs, ubs, ints
+
+
+def scip_status(M: Model, S: State, tol: float, tlimit: float) -> str:
+    """Second opinion through the official checker's SCIP backend. 'INF', 'FEAS' or 'UNK'.
+
+    Uses the checker's own subsystem solve, so FEAS always comes with a point the checker's
+    arithmetic accepts at tol. Any exception gives 'UNK'."""
+    try:
+        if M._scip is None:
+            from mipcc_iis_checker.backend.scip import ScipBackend
+            be = ScipBackend()
+            be.load_mps(M.path)
+            M._scip = be
+        st, _ = M._scip.solve_subsystem(*name_sets(M, S), time_limit=max(tlimit, 1.0), tolerance=tol)
+        return {"INFEASIBLE": "INF", "FEASIBLE": "FEAS"}.get(st, "UNK")
+    except Exception as ex:  # never let the second opinion crash the run
+        log(f"scip_status error {type(ex).__name__}: {ex}")
+        return "UNK"
+
+
+def highs_status(M: Model, S: State, tol: float, tlimit: float) -> str:
+    """Second opinion through the official checker's HiGHS backend, 'INF', 'FEAS' or 'UNK'."""
+    try:
+        st, _ = M.hbe.solve_subsystem(*name_sets(M, S), time_limit=max(tlimit, 1.0), tolerance=tol)
+        return {"INFEASIBLE": "INF", "FEASIBLE": "FEAS"}.get(st, "UNK")
+    except Exception as ex:
+        log(f"highs_status error {type(ex).__name__}: {ex}")
+        return "UNK"
+
+
+def judge_vote(M: Model, S: State, tlimit: float):
+    """Vote of the checker's SCIP and HiGHS backends at the checker tolerance.
+
+    Returns (verdict, quick). FEAS if either finds a point, INF if one proves infeasibility and
+    neither finds a point, else UNK. quick tells a numerical UNK from a timeout."""
+    t = time.time()
+    a = scip_status(M, S, TOL, tlimit / 2)
+    if a == "FEAS":
+        return "FEAS", True
+    b = highs_status(M, S, TOL, tlimit / 2)
+    log(f"judge vote scip={a} highs={b} in {time.time() - t:.1f}s")
+    if b == "FEAS":
+        return "FEAS", True
+    if "INF" in (a, b):
+        return "INF", True
+    return "UNK", time.time() - t < 0.8 * tlimit
+
+
+def valid_certs(M: Model, S: State, certs: dict) -> dict:
+    """Keep only certificates the checker's own arithmetic accepts, as written to JSON."""
+    rows, lbs, ubs, ints = name_sets(M, S)
+    km = M.np.sub_system(rows, lbs, ubs, ints)
+    kind = {"row": "row", "lb": "lower_bound", "ub": "upper_bound", "int": "integer"}
+    out = {}
+    for e, x in certs.items():
+        if not np.all(np.isfinite(x)):
+            continue
+        k, i = e
+        name = M.rnames[i] if k == "row" else M.vnames[i]
+        cert = {M.vnames[j]: float(x[j]) for j in np.flatnonzero(x != 0.0)}
+        try:
+            ok, _ = km.is_feasible(cert, TOL, ignore=(kind[k], name))
+        except Exception:
+            ok = False
+        if ok:
+            out[e] = x
+    return out
+
+
+def _rows_state(S: State, rows) -> State:
+    T = S.copy()
+    keep = np.zeros(len(T.row), bool)
+    keep[np.asarray(rows, dtype=int)] = True
+    T.row &= keep
+    return T
+
+
+def drop(S: State, e):
+    k, i = e
+    getattr(S, k)[i] = False
+
+
+def kept_elements(S: State, M: Model):
+    """Counted elements of S, in the order they are tried for removal."""
+    out = [("row", int(i)) for i in np.flatnonzero(S.row)]
+    out += [("int", int(j)) for j in np.flatnonzero(S.int)]
+    out += [("lb", int(j)) for j in np.flatnonzero(S.lb & ~S.int)]
+    out += [("ub", int(j)) for j in np.flatnonzero(S.ub & ~S.int)]
+    return out
+
+
+def to_json(M: Model, S: State, certs: dict):
+    def cert(e):
+        x = certs.get(e)
+        if x is None:
+            return {}
+        return {"certificate": {M.vnames[j]: float(x[j]) for j in np.flatnonzero(x != 0.0)}}
+
+    rows = {}
+    for i in range(M.m):
+        rows[M.rnames[i]] = {"action": "keep", **cert(("row", i))} if S.row[i] else {"action": "relax"}
+    cols = {}
+    for j in range(M.n):
+        c = {}
+        if M.is_int[j]:
+            c["integrality"] = ({"action": "keep", **cert(("int", j))} if S.int[j] else {"action": "relax"})
+        if not S.int[j]:
+            if np.isfinite(M.lb[j]):
+                c["lower_bound"] = {"action": "keep", **cert(("lb", j))} if S.lb[j] else {"action": "relax"}
+            if np.isfinite(M.ub[j]):
+                c["upper_bound"] = {"action": "keep", **cert(("ub", j))} if S.ub[j] else {"action": "relax"}
+        if c:
+            cols[M.vnames[j]] = c
+    return {"rows": rows, "columns": cols}
+
+
+def write_atomic(path: str, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+class Deadline(Exception):
+    pass
+
+
+# ---- parallel single-element tests ---------------------------------------------------------
+# Workers are spawned fresh and load the model themselves (HiGHS does not survive a fork).
+# A FEAS answer for S minus e stays valid for every later (smaller) S, so it proves e necessary
+# no matter what happens meanwhile. An INF answer is only usable if S did not change since.
+_W = {}
+
+
+_POOLS: list = []  # live worker pools of this process, killed before any exit
+
+
+def _kill_pools():
+    for p in _POOLS:
+        try:
+            for w in getattr(p, "_pool", []):
+                if w.pid:
+                    os.kill(w.pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _w_init(path):
+    import threading as _th
+    try:  # the kernel kills this worker the moment the parent dies, even inside a HiGHS solve
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    M = Model(path)
+    _W["O"] = Oracle(M, 1)
+    _W["M"] = M
+    ppid = os.getppid()
+
+    def orphan_guard():  # never outlive the parent, even after its os._exit
+        while True:
+            if os.getppid() != ppid:
+                os._exit(0)
+            time.sleep(0.5)
+    _th.Thread(target=orphan_guard, daemon=True).start()
+
+
+def _w_test(packed, tlimit, judge=False):
+    M = _W["M"]
+    T = State.__new__(State)
+    T.row = np.unpackbits(packed[0], count=M.m).astype(bool)
+    T.lb = np.unpackbits(packed[1], count=M.n).astype(bool)
+    T.ub = np.unpackbits(packed[2], count=M.n).astype(bool)
+    T.int = np.unpackbits(packed[3], count=M.n).astype(bool)
+    O = _W["O"]
+    O.last = None
+    O.judge = judge
+    st = O.test(T, tlimit)
+    return st, (O.last if st == "FEAS" else None)
+
+
+def _w_cert(packed, e, tlimit):
+    """Raw point for S minus e at tight tolerance, judged by the parent."""
+    M = _W["M"]
+    T = State.__new__(State)
+    T.row = np.unpackbits(packed[0], count=M.m).astype(bool)
+    T.lb = np.unpackbits(packed[1], count=M.n).astype(bool)
+    T.ub = np.unpackbits(packed[2], count=M.n).astype(bool)
+    T.int = np.unpackbits(packed[3], count=M.n).astype(bool)
+    drop(T, e)
+    st, x = _W["O"]._solve(T, False, CERT_TOL, tlimit)
+    return x if st == "FEAS" and x is not None and np.all(np.isfinite(x)) else None
+
+
+def _pack(T: State):
+    return (np.packbits(T.row), np.packbits(T.lb), np.packbits(T.ub), np.packbits(T.int))
+
+
+def main(inst: str, out: str):
+    limit = float(os.environ.get("MIPCC_TIME_LIMIT", "3600"))
+    threads = int(os.environ.get("MIPCC_THREADS", "8"))
+    margin = min(60.0, 0.05 * limit) + 5.0
+    deadline = T0 + limit - margin
+    stop = {"flag": False}
+    signal.signal(signal.SIGTERM, lambda *a: stop.update(flag=True))
+
+    write_atomic(out, {})  # all keep, valid whenever the model is infeasible
+    # watchdog, whatever is running, exit 0 just before the limit. Every write is atomic, so the
+    # file on disk is always a complete answer
+    import threading
+    wd = threading.Timer(max(1.0, T0 + limit - 3.0 - time.time()), lambda: (log("watchdog exit"), _kill_pools(), os._exit(0)))
+    wd.daemon = True
+    wd.start()
+    M = Model(inst)
+    log(f"loaded m={M.m} n={M.n} ints={int(M.is_int.sum())}")
+    O = Oracle(M, threads)
+    best = {"S": None, "size": None}
+    nwork = PAR or threads
+    pool = {"p": None}
+
+    def get_pool():
+        if pool["p"] is None and nwork > 1:
+            import multiprocessing as mp
+            pool["p"] = mp.get_context("spawn").Pool(nwork, initializer=_w_init, initargs=(M.path,))
+            _POOLS.append(pool["p"])
+            log(f"started {nwork} test workers")
+        return pool["p"]
+
+    def remaining():
+        if stop["flag"]:
+            return 0.0
+        return deadline - time.time()
+
+    def extract(seed: int, run_deadline: float, start: State | None = None):
+        """One full extraction, from the whole model or from start (a known infeasible State).
+        Returns a verified infeasible State."""
+        rng = np.random.default_rng(seed)
+        ctx = {"S": start.copy() if start is not None else State(M)}
+        necessary: dict = {}
+        history: list = []
+        last_write = [0.0]
+
+        def left():
+            return min(remaining(), run_deadline - time.time())
+
+        def checkpoint(force=False):
+            # only the first extraction streams to disk, later ones only write if they win
+            if best["S"] is None and (force or time.time() - last_write[0] > 10):
+                write_atomic(out, to_json(M, ctx["S"], {}))
+                last_write[0] = time.time()
+
+        def try_remove(group):
+            if left() <= 0:
+                raise Deadline
+            S = ctx["S"]
+            T = S.copy()
+            for e in group:
+                drop(T, e)
+            t1 = time.time()
+            st = O.test(T, min(left(), max(5.0, 0.2 * left())))
+            if TRACE:
+                log(f"try {group[0][0]} x{len(group)} first={group[0][1]} -> {st} in {time.time()-t1:.2f}s")
+            if st == "INF" and DEBUG_VERIFY:
+                s2 = scip_status(M, T, INF_TOL, 60.0)
+                if s2 != "INF":
+                    log(f"DISAGREE highs=INF scip={s2} size={len(group)}")
+            if st == "INF":
+                for e in group:
+                    drop(S, e)
+                history.append(list(group))
+                checkpoint()
+                return True
+            if st == "FEAS" and len(group) == 1:
+                necessary[group[0]] = True
+            return False
+
+        def par_filter(cand, k0):
+            """Parallel deletion over cand, starting with groups of size k0.
+
+            Groups are tested concurrently against the current S. A fresh INF drops the group,
+            an INF that arrives after S changed goes to a speculative group tried later as one,
+            a failed group is split in two and requeued in front, a failed single element is
+            necessary (FEAS) or kept (UNK). Raises Deadline when out of time."""
+            from collections import deque
+            P = get_pool()
+            k = max(1, k0)
+            pending = deque(cand[i:i + k] for i in range(0, len(cand), k))
+            inflight = []  # (async result, group, version)
+            spec: list = []
+            version = [0]
+
+            def kept(e):
+                return getattr(ctx["S"], e[0])[e[1]] and e not in necessary
+
+            took: list = []  # durations of decisive (INF or FEAS) answers
+            grp = {"n": 0, "inf": 0}  # group tests answered, and how many removed their group
+            recs: dict = {}  # size bucket -> list of (duration, answer) of decided group tests
+
+            def bucket(n):
+                return max(0, int(n).bit_length() - 1)
+
+            def cap_for(n):
+                """Stopping rule of guidance.md Proposition 2.5. Continue a group test of size n
+                at age c while the remaining time of past tests of the same size that ran past c
+                is below the INF count among them times the cost of removing a split INF group."""
+                b = bucket(n)
+                r = recs.get(b, [])
+                if len(r) < 5:
+                    return None  # too little evidence, never cut
+                inf_half = [t for t, a in recs.get(b - 1, []) if a == "INF"] or [t / 2 for t, a in r if a == "INF"]
+                if not inf_half:
+                    return 5.0  # no group of this size ever came back INF
+                a_split = 2.0 * sum(inf_half) / len(inf_half)
+                for c in sorted({t for t, _ in r}):
+                    longer = [(t, a) for t, a in r if t > c]
+                    n_inf = sum(a == "INF" for _, a in longer)
+                    if sum(t - c for t, _ in longer) >= n_inf * a_split:
+                        return max(5.0, c)
+                return None
+
+            def p_hat():
+                """Maximum likelihood p for P(group of size k is INF) = p^k. Searched over
+                r = 1 - p on a log grid from 1e-6 to 0.9, in log space so nothing underflows."""
+                obs = [(len(g), a) for g, a in grp_obs]
+                if len(obs) < 10:
+                    return None
+                best_p, best_ll = None, -math.inf
+                for r in np.logspace(-6, math.log10(0.9), 240):
+                    lp = math.log1p(-r)
+                    ll = 0.0
+                    for kk, a in obs:
+                        x = kk * lp  # log of p^k
+                        ll += x if a == "INF" else math.log(max(1e-300, -math.expm1(x)))
+                    if ll > best_ll:
+                        best_p, best_ll = 1.0 - r, ll
+                return best_p
+
+            grp_obs: list = []  # (group, answer) of fresh group tests, for p_hat
+            mode = {"single": False}
+
+            def submit(group):
+                T = ctx["S"].copy()
+                for e in group:
+                    drop(T, e)
+                tl = min(left(), max(5.0, 0.2 * left()))
+                if len(group) > 1:
+                    c = cap_for(len(group))
+                    if c is not None:
+                        tl = min(tl, c)
+                inflight.append((P.apply_async(_w_test, (_pack(T), tl, O.judge)), group, version[0],
+                                 time.time()))
+
+            try:
+                while pending or inflight or spec:
+                    if left() <= 0:
+                        raise Deadline
+                    spec = [e for e in spec if kept(e)]
+                    busy_spec = any(isinstance(f[2], tuple) for f in inflight)
+                    if spec and not busy_spec and len(inflight) < nwork:
+                        submit(spec)
+                        inflight[-1] = (inflight[-1][0], inflight[-1][1], ("spec", version[0]), inflight[-1][3])
+                        spec = []
+                    while pending and len(inflight) < nwork:
+                        g = [e for e in pending.popleft() if kept(e)]
+                        if not g:
+                            continue
+                        if len(g) == 1 and O.cached_witness(ctx["S"], g[0]) is not None:
+                            necessary[g[0]] = True
+                            continue
+                        submit(g)
+                    done = [f for f in inflight if f[0].ready()]
+                    if not done:
+                        if not inflight and not pending and not spec:
+                            break
+                        time.sleep(0.005)
+                        continue
+                    for f in done:
+                        inflight.remove(f)
+                        res, group, tag, t_sub = f
+                        is_spec = isinstance(tag, tuple)
+                        v = tag[1] if is_spec else tag
+                        st, x = res.get()
+                        dur = time.time() - t_sub
+                        if st in ("INF", "FEAS"):
+                            took.append(dur)
+                        if len(group) > 1 and not is_spec:
+                            grp["n"] += 1
+                            grp["inf"] += st == "INF"
+                            if st in ("INF", "FEAS"):
+                                recs.setdefault(bucket(len(group)), []).append((dur, st))
+                                grp_obs.append((group, st))
+                            try:
+                                ph = p_hat()
+                            except Exception as ex:  # an estimate must never stop the filter
+                                log(f"p_hat failed {type(ex).__name__}: {ex}")
+                                ph = None
+                            if ph is not None and 1.0 - ph >= 0.38 and not mode["single"]:
+                                # Ungar's bound (guidance.md Fact 2.3), groups cannot beat singletons
+                                mode["single"] = True
+                                flat = [e for g in pending for e in g]
+                                pending.clear()
+                                pending.extend([e] for e in flat)
+                                log(f"group tests switched off, estimated necessary share {1 - ph:.2f}")
+                        if x is not None:
+                            O.add_point(x)
+                        fresh = v == version[0]
+                        if st == "INF" and fresh:
+                            live = [e for e in group if getattr(ctx["S"], e[0])[e[1]]]
+                            for e in live:
+                                drop(ctx["S"], e)
+                            if live:
+                                history.append(live)
+                                version[0] += 1
+                                checkpoint()
+                        elif st == "INF":
+                            spec.extend(group)  # S changed meanwhile, try them together later
+                        elif len(group) == 1:
+                            if st == "FEAS":
+                                necessary[group[0]] = True
+                        elif mode["single"]:
+                            pending.extendleft([e] for e in reversed(group))
+                        else:  # split and retry the halves first
+                            h = len(group) // 2
+                            pending.appendleft(group[h:])
+                            pending.appendleft(group[:h])
+                        if TRACE:
+                            log(f"par x{len(group)} {group[0]} -> {st} stale={not fresh} spec={is_spec}")
+            finally:
+                if inflight:  # abandon running tests, restart the pool so stale work stops
+                    P.terminate()
+                    pool["p"] = None
+
+        def replace(T):
+            S = ctx["S"]
+            removed = [e for e in kept_elements(S, M) if not getattr(T, e[0])[e[1]]]
+            ctx["S"] = T
+            history.append(removed)
+            checkpoint(force=True)
+
+        try:
+            S = ctx["S"]
+            # stage 1, relax all integrality at once if the LP relaxation is infeasible
+            if start is not None:
+                pass  # start is already small, go straight to the deletion filter
+            elif S.int.any() and seed % 2 == 0:  # odd reruns keep integrality, to reach mixed IISs
+                ints = [("int", int(j)) for j in np.flatnonzero(S.int)]
+                if try_remove(ints):
+                    log("LP relaxation infeasible, all integrality relaxed")
+            # stage 1b, LP relaxation infeasible, jump to HiGHS's LP IIS (first extraction only)
+            if not ctx["S"].int.any() and LP_IIS and seed == 0 and start is None:
+                T = O.lp_iis(ctx["S"], min(left(), 0.3 * left()))
+                if T is not None:
+                    st = O.test(T, min(left(), 60.0))
+                    log(f"LP IIS has {len(kept_elements(T, M))} elements, own test {st}")
+                    if st == "INF":
+                        replace(T)
+            # stage 1c, pure-integer models with integral data, CP-SAT core-guided row filter
+            used_cp = False
+            S = ctx["S"]
+            if CPSAT and S.int.any() and left() > 0 and start is None:
+                import cpcore
+                if (seed % 3 != 2) and cpcore.applicable(M, S):  # every third rerun goes without CP-SAT
+                    def on_shrink(C):
+                        keep = np.zeros(M.m, bool)
+                        keep[C] = True
+                        S2 = ctx["S"]
+                        removed = [("row", int(i)) for i in np.flatnonzero(S2.row & ~keep)]
+                        if removed:
+                            S2.row &= keep
+                            history.append(removed)
+                            checkpoint()
+                    rows = np.flatnonzero(S.row)
+                    rows = rows[rng.permutation(len(rows))] if seed else rows
+                    C, pts = cpcore.run_in_subprocess(M, rows.tolist(), threads, seed, CP_SHARE * left(), log)
+                    for x in pts:
+                        O.add_point(np.asarray(x, dtype=float))
+                    if C is not None and O.test(_rows_state(ctx["S"], C), min(left(), 60.0)) != "FEAS":
+                        on_shrink(C)
+                        used_cp = True
+                    elif C is not None:
+                        log("cpsat core rejected, a point satisfies it")
+            # stage 1d, large models, witness-guided additive phase
+            S = ctx["S"]
+            big = S.row.sum() > ADD_MIN_ROWS
+            use_add = big if seed == 0 else (S.row.sum() > 100 and (seed % 2 == 1) != big)
+            if not used_cp and use_add and left() > 0 and start is None:
+                T = S.copy()
+                T.row[:] = False
+                t_add = time.time()
+                steps = 0
+                scale = 1.0 + abs(M.A).max(axis=1).toarray().ravel()
+                jitter = 1.0 + 0.5 * rng.random(M.m) if seed else np.ones(M.m)
+                st = "UNK"
+                while left() > 0:
+                    st = O.test(T, min(left(), max(5.0, 0.1 * left())))
+                    steps += 1
+                    if st != "FEAS":
+                        break
+                    x = O.last
+                    act = M.A @ x
+                    gap = np.maximum(np.where(M.is_le, act - M.rhs, -np.inf),
+                                     np.where(M.is_ge, M.rhs - act, -np.inf))
+                    cand = np.flatnonzero(S.row & ~T.row & (gap > TOL))
+                    if len(cand) == 0:
+                        st = "UNK"
+                        break
+                    nadd = max(1, int(T.row.sum()) // 20)
+                    pick = cand[np.argsort(-(gap[cand] / scale[cand] * jitter[cand]))[:nadd]]
+                    T.row[pick] = True
+                log(f"additive phase {st} with {int(T.row.sum())} rows after {steps} tests"
+                    f" in {time.time()-t_add:.1f}s")
+                if st == "INF":
+                    replace(T)
+            # odd reruns from the whole model keep integrality. If the LP relaxation is infeasible,
+            # find the rows of an LP IIS so the row phase can try them first
+            first_rows: set = set()
+            if seed % 2 == 1 and start is None and ctx["S"].int.any() and left() > 0:
+                R = ctx["S"].copy()
+                R.int[:] = False
+                if O._solve(R, True, INF_TOL, min(left(), 30.0))[0] == "INF":
+                    T = O.lp_iis(R, min(left(), 0.1 * left()))
+                    if T is not None:
+                        first_rows = set(np.flatnonzero(T.row).tolist())
+                        log(f"dual-first order, {len(first_rows)} LP IIS rows tried first")
+            # stage 2, deletion filter with dynamic batches
+            for phase in ("row", "int", "lb", "ub"):
+                if phase == "int":
+                    # a variable in no kept row is separable from the rest, its integrality and
+                    # bounds can go without a test (S minus them is infeasible iff S is)
+                    S = ctx["S"]
+                    used = np.zeros(M.n, bool)
+                    used[M.A[np.flatnonzero(S.row)].indices] = True
+                    # unless the variable's own domain is empty, then it is an IIS by itself
+                    with np.errstate(invalid="ignore"):
+                        ok_dom = (M.lb <= M.ub) & (~M.is_int | (np.ceil(M.lb - TOL) <= np.floor(M.ub + TOL)))
+                    loose = ~used & ok_dom & (S.int | S.lb | S.ub)
+                    if loose.any():
+                        gone = ([("int", int(j)) for j in np.flatnonzero(loose & S.int)]
+                                + [("lb", int(j)) for j in np.flatnonzero(loose & S.lb)]
+                                + [("ub", int(j)) for j in np.flatnonzero(loose & S.ub)])
+                        for e in gone:
+                            drop(S, e)
+                        history.append(gone)
+                        log(f"dropped {len(gone)} elements of {int(loose.sum())} variables in no kept row")
+                cand = [e for e in kept_elements(ctx["S"], M) if e[0] == phase]
+                if seed:
+                    cand = [cand[q] for q in rng.permutation(len(cand))]
+                if phase == "row" and first_rows:
+                    # dual-first order (guidance.md 3.2), rows behind LP infeasibility go first so
+                    # the rest of the deletion runs where only integrality makes S infeasible
+                    cand = [e for e in cand if e[1] in first_rows] + [e for e in cand if e[1] not in first_rows]
+                k = max(1, len(cand) // 8)
+                i = 0
+                while i < len(cand):
+                    S = ctx["S"]
+                    group = [e for e in cand[i:i + k] if getattr(S, e[0])[e[1]] and e not in necessary]
+                    if not group:
+                        i += k
+                        continue
+                    if len(group) == 1 and O.cached_witness(S, group[0]) is not None:
+                        necessary[group[0]] = True
+                        i += 1
+                        continue
+                    if nwork > 1 and len(cand) - i >= 2 * nwork:
+                        # parallel from here on, groups small enough to keep every worker busy
+                        par_filter(cand[i:], max(1, min(k, (len(cand) - i) // (2 * nwork))))
+                        break
+                    if try_remove(group):
+                        i += k
+                        k = min(2 * k, max(1, len(cand)))
+                    elif k > 1:
+                        k = max(1, k // 4)
+                    else:
+                        i += 1
+                log(f"phase {phase} done, kept {len(kept_elements(ctx['S'], M))}, calls {O.calls}")
+        except Deadline:
+            log("deadline during filtering")
+            if best["S"] is not None and not O.judge:
+                return None, None  # an unfinished improvement run is useless
+
+        # second opinion, if SCIP finds S feasible (or fails fast), undo removals until it does not
+        S = ctx["S"]
+        vstat = "UNK"
+        hard_left = T0 + limit - 10.0 - time.time()
+        if VERIFY and history and hard_left > 5:
+            budget = min(hard_left / 3, 300.0)
+            st, quick = judge_vote(M, S, budget)
+            vstat = st
+            log(f"final verify {st} quick={quick}")
+            if st in ("FEAS", "UNK"):
+                if best["S"] is not None and not O.judge:
+                    return None, None
+                def state_after(p):
+                    T = start.copy() if start is not None else State(M)
+                    for g in history[:p]:
+                        for e in g:
+                            drop(T, e)
+                    return T
+                lo, hi = 0, len(history)
+                while hi - lo > 1 and time.time() < T0 + limit - 15.0:
+                    mid = (lo + hi) // 2
+                    lft = T0 + limit - 15.0 - time.time()
+                    if judge_vote(M, state_after(mid), max(2.0, lft / 4))[0] == "INF":  # UNK is not INF
+                        lo = mid
+                    else:
+                        hi = mid
+                if lo == 0 and st == "UNK":
+                    # nothing smaller verifies, an undecided S is no worse than an undecided model,
+                    # unless the whole model itself is decidable
+                    lft = T0 + limit - 12.0 - time.time()
+                    whole = judge_vote(M, State(M), max(2.0, lft / 2))[0] if lft > 4 else "UNK"
+                    S = State(M) if whole == "INF" else S
+                    vstat = whole if whole == "INF" else "UNK"
+                else:
+                    S = state_after(lo)
+                    vstat = "INF" if lo > 0 else "UNK"
+                log(f"backtracked to {lo} of {len(history)} removal steps, kept {len(kept_elements(S, M))}")
+        # free size cut (soundness.md Corollary 1a)
+        swap = np.flatnonzero(M.is_int & ~S.int & S.lb & S.ub & np.isfinite(M.lb) & np.isfinite(M.ub))
+        if len(swap):
+            S.int[swap] = True
+            log(f"kept integrality instead of both bounds for {len(swap)} variables, size -{len(swap)}")
+        return S, vstat
+
+    def certify(S, hard_stop: float, write: bool = False):
+        certs = {}
+        kept = kept_elements(S, M)
+        for e in kept:
+            if time.time() > hard_stop:
+                break
+            x = O.cached_witness(S, e)
+            if x is not None:
+                certs[e] = x
+        if write:  # stored-point certificates go to disk before any further solving
+            write_atomic(out, to_json(M, S, valid_certs(M, S, certs)))
+        todo = [e for e in kept if e not in certs]
+        P = get_pool() if len(todo) >= 2 * nwork else None
+        if P is None:
+            for e in todo:
+                if remaining() <= 0 or time.time() > hard_stop:
+                    break
+                x = O.certificate(S, e, min(remaining(), 30.0))
+                if x is not None:
+                    certs[e] = x
+        else:
+            packed = _pack(S)
+            todo = list(reversed(todo))
+            inflight = []
+            last_w = time.time()
+            while (todo or inflight) and remaining() > 0 and time.time() < hard_stop:
+                while todo and len(inflight) < nwork:
+                    e = todo.pop()
+                    if e in certs:
+                        continue
+                    x = O.cached_witness(S, e)  # a point from another certificate may do
+                    if x is not None:
+                        certs[e] = x
+                        continue
+                    tl = min(remaining(), hard_stop - time.time(), 30.0)
+                    inflight.append((P.apply_async(_w_cert, (packed, e, max(tl, 1.0))), e))
+                done = [f for f in inflight if f[0].ready()]
+                if not done:
+                    time.sleep(0.005)
+                    continue
+                for f in done:
+                    inflight.remove(f)
+                    x = f[0].get()
+                    if x is None:
+                        continue
+                    x = snap(M, x)
+                    O.add_point(x)
+                    e = f[1]
+                    b = broken_kept(M, S, violations(M, x, TOL - MARGIN))
+                    if b == [e] and O._strict(x, e):
+                        certs[e] = x
+                if write and time.time() - last_w > 30:
+                    write_atomic(out, to_json(M, S, valid_certs(M, S, certs)))
+                    last_w = time.time()
+            if inflight:
+                P.terminate()
+                pool["p"] = None
+        good = valid_certs(M, S, certs)
+        if len(good) < len(certs):
+            log(f"dropped {len(certs) - len(good)} certificates the checker arithmetic rejects")
+        return good
+
+    # first extraction, written as soon as it exists, then certified
+    t_first = time.time()
+    # leave the judge vote enough time on big models, it was starved on maritime-jg3d9
+    S, vstat = extract(0, deadline - min(0.08 * limit, 240.0))
+    t_first = time.time() - t_first
+    best["S"], best["size"], best["v"] = S, len(kept_elements(S, M)), vstat
+    write_atomic(out, to_json(M, S, {}))
+    good = certify(S, T0 + limit - 8.0, write=True)
+    write_atomic(out, to_json(M, S, good))
+    log(f"extraction 0 kept={best['size']} certs={len(good)} in {t_first:.1f}s calls={O.calls}")
+
+    # judge mode, when the second opinion could not confirm our answer the model is numerically
+    # hard (osun, otra), so extract again with the checker's own backends as the oracle
+    if vstat != "INF" and remaining() > 60:
+        O.judge = True
+        log("judge mode on, extracting again with the checker backends as oracle")
+        tj = time.time()
+        S2, v2 = extract(0, deadline - min(0.08 * limit, 240.0))
+        if S2 is not None:
+            n2 = len(kept_elements(S2, M))
+            log(f"judge extraction kept={n2} verify={v2} in {time.time() - tj:.1f}s")
+            if (v2 == "INF", -n2) > (best["v"] == "INF", -best["size"]):
+                good = certify(S2, T0 + limit - 8.0)
+                best["S"], best["size"], best["v"] = S2, n2, v2
+                write_atomic(out, to_json(M, S2, good))
+
+    # improvement, rerun with shuffled orders while time allows, keep the smallest verified answer
+    seed = 0
+    stale = 0
+    sizes = [best["size"]]  # sizes of finished extractions, for the rerun value estimate
+
+    def rerun_value():
+        """Expected size gain of one more rerun, guidance.md Lemma 5.3, sizes taken as normal."""
+        mu = sum(sizes) / len(sizes)
+        sd = (sum((x - mu) ** 2 for x in sizes) / (len(sizes) - 1)) ** 0.5 if len(sizes) > 1 else 0.1 * mu
+        sd = max(sd, 0.02 * mu, 0.5)
+        z = (best["size"] - mu) / sd
+        Phi = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+        phi = math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+        return sd * (z * Phi + phi)
+
+    # rerun while time allows and the expected gain is at least half an element. The stale count
+    # stays as a backstop against long runs of unfinished reruns
+    while (IMPROVE and remaining() > max(30.0, 3.0 * t_first) and stale < 3 * IMPROVE_STALE
+           and (len(sizes) < 3 or rerun_value() >= 0.5)):
+        seed += 1
+        t1 = time.time()
+        # odd reruns keep integrality and search mixed IISs, they need more time than the LP route
+        span = max(60.0, 4.0 * t_first) if seed % 2 == 0 else max(120.0, 4.0 * t_first, 0.3 * remaining())
+        B = best["S"]
+        start = None
+        if seed == 1 and B is not None and not B.int.any() and M.is_int.any():
+            # the best answer is an LP IIS. Give back integrality to the integer variables in its
+            # rows: still infeasible, and with integrality some rows may become unnecessary,
+            # which reaches mixed IISs smaller than any LP IIS (stargod)
+            start = B.copy()
+            used = np.zeros(M.n, bool)
+            used[M.A[np.flatnonzero(B.row)].indices] = True
+            start.int = M.is_int & used
+            log(f"rerun 1 starts from the LP IIS with integrality on {int(start.int.sum())} variables")
+        S2, v2 = extract(seed, time.time() + min(remaining() / 2, span), start)
+        if S2 is None:
+            log(f"extraction {seed} unfinished or not verified")
+            stale += 1
+            continue
+        n2 = len(kept_elements(S2, M))
+        log(f"extraction {seed} kept={n2} verify={v2} in {time.time()-t1:.1f}s (best {best['size']} {best['v']})")
+        # a subsystem the second solver proves infeasible beats one it cannot decide, then smaller wins
+        better = (v2 == "INF", -n2) > (best["v"] == "INF", -best["size"])
+        stale = 0 if better else stale + 1
+        sizes.append(n2)
+        if better:
+            good2 = certify(S2, deadline)
+            best["S"], best["size"], best["v"], good = S2, n2, v2, good2
+            write_atomic(out, to_json(M, S2, good2))
+    log(f"done kept={best['size']} certs={len(good)} rounds={seed} calls={O.calls}")
+    dump = os.environ.get("IIS_DUMP")
+    if dump:  # witness masks and the final answer, for the offline lower bound (guidance.md 1)
+        try:
+            pts = O.cache
+            def stack(k):
+                return np.packbits(np.array([v[k] for _, v in pts], bool), axis=1) if pts else np.zeros((0, 0), np.uint8)
+            B = best["S"]
+            np.savez_compressed(os.path.join(dump, Path(out).stem + ".witness.npz"),
+                                vr=stack(0), vl=stack(1), vu=stack(2), vi=stack(3), m=M.m, n=M.n,
+                                row=B.row, lb=B.lb, ub=B.ub, int=B.int, is_int=M.is_int)
+            log(f"dumped {len(pts)} witness masks")
+        except Exception as ex:
+            log(f"witness dump failed {type(ex).__name__}: {ex}")
+    if pool["p"] is not None:
+        pool["p"].terminate()
+
+
+def supervise(inst: str, out: str) -> int:
+    """Run the solver as a child in its own process group and kill the whole group shortly
+    before the limit. A long C-level solve can hold the interpreter lock, which keeps the
+    child's own watchdog from firing, so only an outside process can guarantee the deadline.
+    The answer on disk is always complete because every write is atomic."""
+    import subprocess
+    limit = float(os.environ.get("MIPCC_TIME_LIMIT", "3600"))
+    if not os.path.exists(out):
+        write_atomic(out, {})
+    env = dict(os.environ, IIS_CHILD="1", IIS_T0=repr(T0))
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), inst, out], env=env,
+                         start_new_session=True)
+
+    def kill_group(*_):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            pass
+    signal.signal(signal.SIGTERM, lambda *a: (kill_group(), os._exit(0)))
+    try:
+        p.wait(timeout=max(1.0, T0 + limit - 2.0 - time.time()))
+    except subprocess.TimeoutExpired:
+        print(f"[{time.time() - T0:8.2f}s] supervisor killed the solver at the deadline", file=sys.stderr)
+    kill_group()  # workers too, even after a normal exit
+    return 0
+
+
+if __name__ == "__main__":
+    if os.environ.get("IIS_CHILD") != "1" and os.environ.get("IIS_SUPERVISE", "1") == "1":
+        try:
+            supervise(sys.argv[1], sys.argv[2])
+        except Exception:
+            import traceback
+            traceback.print_exc()
+        sys.exit(0)
+    try:
+        main(sys.argv[1], sys.argv[2])
+    except Exception:  # never exit non-zero, the answer already on disk is valid
+        import traceback
+        traceback.print_exc()
+        if not os.path.exists(sys.argv[2]):
+            write_atomic(sys.argv[2], {})
+    _kill_pools()
+    sys.exit(0)
