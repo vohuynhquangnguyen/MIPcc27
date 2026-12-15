@@ -4,6 +4,11 @@ Our entry for the MIP Workshop 2027 computational competition, small infeasible 
 infeasible MILPs. This repo holds the current best solver version (v32) and a summary of where
 things stand. Development and the full experiment log live in a private working repo.
 
+Docs
+
+- [How the solver works](docs/how-it-works.md), the pipeline step by step
+- [Running and settings](docs/running.md), commands and every setting
+
 ## Best version right now, v32
 
 Two full runs on the 50 public `smallset` instances, 600 s, 8 threads, checked with the official
